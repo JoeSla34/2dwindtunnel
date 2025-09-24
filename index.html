@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>2D Wind Tunnel — Drag & Cd estimate (working)</title>
+<style>
+  body { margin:0; display:flex; flex-direction:column; align-items:center; background:#111; color:#eee; font-family:Arial,Helvetica,sans-serif;}
+  canvas { border:2px solid #444; margin-top:10px; background:#000; image-rendering:pixelated; }
+  #controls { margin-top:10px; display:flex; flex-wrap:wrap; gap:12px; align-items:center; }
+  label { font-size:14px; }
+  #metrics { margin-top:8px; font-size:14px; }
+  .small { font-size:12px; color:#bbb; }
+  input[type=number] { background:#222; color:#eee; border:1px solid #333; padding:2px 6px; }
+</style>
+</head>
+<body>
+  <h2>2D Wind Tunnel — Drag & Cd estimate (working)</h2>
+
+  <div id="controls">
+    <label>Wind Speed (m/s): <input id="speed" type="range" min="0.5" max="20" step="0.5" value="3"></label>
+    <span id="speedValue">3</span>
+
+    <label><input id="toggleParticles" type="checkbox" checked> Show Particles</label>
+    <label><input id="togglePressure" type="checkbox" checked> Show Pressure Grid</label>
+    <label><input id="toggleStreamlines" type="checkbox" checked> Streamlines</label>
+    <label><input id="toggleVelocity" type="checkbox"> Velocity Coloring</label>
+    <label><input id="toggleTurbulence" type="checkbox"> Turbulence Highlight</label>
+
+    <label class="small">pixels / meter:
+      <input id="ppm" type="number" value="100" min="1" step="1" style="width:80px">
+    </label>
+    <label class="small">air density ρ (kg/m³):
+      <input id="rho" type="number" value="1.225" step="0.01" style="width:90px">
+    </label>
+
+    <button id="recenter">Recenter obstacle</button>
+  </div>
+
+  <div id="metrics">Uref: 0 m/s &nbsp; | &nbsp; Drag (N/m): 0 &nbsp; | &nbsp; Cd (2D per m): 0</div>
+
+  <canvas id="tunnel" width="900" height="500"></canvas>
+
+<script>
+// ---- DOM elements ----
+const canvas = document.getElementById('tunnel');
+const ctx = canvas.getContext('2d');
+
+const speedSlider = document.getElementById('speed');
+const speedValue = document.getElementById('speedValue');
+const showParticles = document.getElementById('toggleParticles');
+const showPressure = document.getElementById('togglePressure');
+const showStreamlines = document.getElementById('toggleStreamlines');
+const showVelocity = document.getElementById('toggleVelocity');
+const showTurbulence = document.getElementById('toggleTurbulence');
+const ppmInput = document.getElementById('ppm');
+const rhoInput = document.getElementById('rho');
+const metricsDiv = document.getElementById('metrics');
+const recenterBtn = document.getElementById('recenter');
+
+let windSpeed = parseFloat(speedSlider.value);
+speedSlider.addEventListener('input', ()=>{
+  windSpeed = parseFloat(speedSlider.value);
+  speedValue.textContent = windSpeed;
+});
+
+// recenter obstacle
+recenterBtn.addEventListener('click', ()=>{
+  obstacle.x = canvas.width/2;
+  obstacle.y = canvas.height/2;
+});
+
+// ---- sim parameters ----
+const obstacle = { x:450, y:250, r:70 };
+const gridSize = 10;
+const cols = Math.ceil(canvas.width / gridSize);
+const rows = Math.ceil(canvas.height / gridSize);
+let numParticles = 20000; // tweak for speed/quality
+const particles = [];
+
+// velocity field grid
+const field = Array.from({length:cols}, ()=> Array.from({length:rows}, ()=> ({vx:windSpeed, vy:0})) );
+
+// noise helper
+function noise(x,y){ return Math.sin(x*0.1)*Math.cos(y*0.1); }
+
+// spawn a particle (initial x random so tunnel fills quickly)
+function spawnParticle(){
+  const x = Math.random() * canvas.width;
+  const y = Math.random() * canvas.height;
+  const showTrail = (Math.random() < 0.02); // 2% have streamlines
+  particles.push({ x, y, vx: windSpeed, vy: 0, trail: [], showTrail });
+}
+
+// init
+for(let i=0;i<numParticles;i++) spawnParticle();
+
+// update the velocity field (obstacle + wake)
+function updateField(){
+  for(let i=0;i<cols;i++){
+    for(let j=0;j<rows;j++){
+      const cx = i*gridSize + gridSize/2;
+      const cy = j*gridSize + gridSize/2;
+      const dx = cx - obstacle.x;
+      const dy = cy - obstacle.y;
+      const dist = Math.hypot(dx,dy);
+
+      if(dist < obstacle.r + 20){
+        const force = (obstacle.r + 20 - dist) * 0.02;
+        field[i][j].vx = windSpeed * (1 - force);
+        field[i][j].vy = dy * 0.01;
+      } else if (cx > obstacle.x + obstacle.r) {
+        const decayX = 250, decayY = 200, base = 0.05;
+        const strength = base * Math.exp(-(cx-(obstacle.x+obstacle.r))/decayX) * Math.exp(-(dy*dy)/(decayY*decayY));
+        field[i][j].vy = (obstacle.y - cy) * strength*0.5 + noise(cx,cy)*0.25;
+        field[i][j].vx = windSpeed * 0.98;
+      } else {
+        field[i][j].vx = windSpeed;
+        field[i][j].vy = 0;
+      }
+    }
+  }
+}
+
+// main update: updateField -> compute pressure (raw) -> smooth -> update particles -> compute sumVx2 for drag integration
+function updateParticles(){
+  updateField();
+
+  // ensure particle count
+  while(particles.length < numParticles) spawnParticle();
+
+  // raw pressure (counts) and helper arrays
+  const count = Array.from({length:cols}, ()=> new Array(rows).fill(0));
+  for(const p of particles){
+    const i = Math.floor(p.x / gridSize);
+    const j = Math.floor(p.y / gridSize);
+    if(i>=0 && i<cols && j>=0 && j<rows) count[i][j]++;
+  }
+
+  // smooth pressure (3x3 average)
+  const smooth = Array.from({length:cols}, ()=> new Array(rows).fill(0));
+  for(let i=0;i<cols;i++){
+    for(let j=0;j<rows;j++){
+      let s=0, c=0;
+      for(let di=-1; di<=1; di++){
+        for(let dj=-1; dj<=1; dj++){
+          const ni=i+di, nj=j+dj;
+          if(ni>=0 && ni<cols && nj>=0 && nj<rows){ s += count[ni][nj]; c++; }
+        }
+      }
+      smooth[i][j] = s / Math.max(1,c);
+    }
+  }
+
+  // update particles using velocity field and pressure gradient
+  for(const p of particles){
+    const i = Math.floor(p.x / gridSize);
+    const j = Math.floor(p.y / gridSize);
+
+    if(i>=0 && i<cols && j>=0 && j<rows){
+      const f = field[i][j];
+      p.vx = f.vx;
+      p.vy += (f.vy - p.vy) * 0.15;
+    }
+
+    const pi = Math.min(Math.max(i,1), cols-2);
+    const pj = Math.min(Math.max(j,1), rows-2);
+    const gradX = (smooth[pi+1][pj] - smooth[pi-1][pj]) * 0.02;
+    const gradY = (smooth[pi][pj+1] - smooth[pi][pj-1]) * 0.02;
+
+    // slight interaction/avoidance
+    p.vx -= gradX * 0.3;
+    p.vy -= gradY * 0.3;
+
+    // step
+    p.x += p.vx;
+    p.y += p.vy;
+
+    // wall confinement
+    if(p.y < 0) { p.y = 0; p.vy *= -0.3; }
+    if(p.y > canvas.height) { p.y = canvas.height; p.vy *= -0.3; }
+
+    // obstacle collision + slide
+    const dx = p.x - obstacle.x, dy = p.y - obstacle.y;
+    const dist = Math.hypot(dx,dy);
+    if(dist < obstacle.r){
+      const ang = Math.atan2(dy,dx);
+      p.x = obstacle.x + Math.cos(ang) * (obstacle.r + 1);
+      p.y = obstacle.y + Math.sin(ang) * (obstacle.r + 1);
+      p.vx *= 0.9;
+      p.vy *= 0.7;
+    }
+
+    // respawn at left when reaching right (clear trail)
+    if(p.x >= canvas.width){
+      p.x = 0;
+      p.y = Math.random() * canvas.height;
+      p.trail = [];
+    }
+
+    // trails for subset
+    if(showStreamlines.checked && p.showTrail){
+      p.trail.push({x: p.x, y: p.y});
+      if(p.trail.length > 20) p.trail.shift();
+    } else {
+      p.trail = [];
+    }
+  }
+
+  // Now compute sumVx2 and counts after particles are moved (for momentum integration)
+  const sumVx2 = Array.from({length:cols}, ()=> new Array(rows).fill(0));
+  const cntV = Array.from({length:cols}, ()=> new Array(rows).fill(0));
+  for(const p of particles){
+    const i = Math.floor(p.x / gridSize);
+    const j = Math.floor(p.y / gridSize);
+    if(i>=0 && i<cols && j>=0 && j<rows){
+      sumVx2[i][j] += p.vx * p.vx;
+      cntV[i][j] ++;
+    }
+  }
+
+  return { smooth, count, sumVx2, cntV };
+}
+
+// --- improved particle-based drag estimate --- //
+const dragHistory = [];
+const historyLength = 40;
+
+function estimateDragAndCd_improved(grids){
+  const ppm = parseFloat(ppmInput.value) || 100;
+  const rho = parseFloat(rhoInput.value) || 1.225;
+  const cellHeight_m = gridSize / ppm; // meters per cell vertically
+  const cellArea = cellHeight_m * 1.0; // per-unit-depth
+
+  // choose slices farther out to include full wake recovery
+  const xin_px  = Math.max(2, Math.floor(obstacle.x - obstacle.r*3));
+  const xout_px = Math.min(canvas.width-5, Math.floor(obstacle.x + obstacle.r*4));
+  const xin = Math.floor(xin_px / gridSize);
+  const xout = Math.floor(xout_px / gridSize);
+
+  // integrate u^2 over vertical and across a small window of columns (to reduce sparsity)
+  const win = 1; // include xin-win .. xin+win columns
+  let sum_in = 0, sum_out = 0;
+
+  for(let i = Math.max(0, xin-win); i <= Math.min(cols-1, xin+win); i++){
+    for(let j=0;j<rows;j++){
+      const cnt = grids.cntV[i][j];
+      const u2 = (cnt>0) ? (grids.sumVx2[i][j] / cnt) : (field[i] && field[i][j] ? field[i][j].vx*field[i][j].vx : windSpeed*windSpeed);
+      sum_in += u2 * cellArea;
+    }
+  }
+  for(let i = Math.max(0, xout-win); i <= Math.min(cols-1, xout+win); i++){
+    for(let j=0;j<rows;j++){
+      const cnt = grids.cntV[i][j];
+      const u2 = (cnt>0) ? (grids.sumVx2[i][j] / cnt) : (field[i] && field[i][j] ? field[i][j].vx*field[i][j].vx : windSpeed*windSpeed);
+      sum_out += u2 * cellArea;
+    }
+  }
+
+  // momentum deficit (N / m) per unit depth
+  const F = rho * (sum_in - sum_out);
+
+  // reference: Uref = windSpeed (m/s), obstacle diameter in meters = 2*r / ppm
+  const Uref = windSpeed;
+  const D_m = (obstacle.r * 2) / ppm;
+  const Aref = D_m * 1.0;
+  const denom = 0.5 * rho * Uref * Uref * (Aref || 1e-9);
+  const Cd = denom > 0 ? F / denom : 0;
+
+  dragHistory.push({F, Cd});
+  if(dragHistory.length > historyLength) dragHistory.shift();
+  let avgF=0, avgCd=0;
+  for(const it of dragHistory){ avgF += it.F; avgCd += it.Cd; }
+  avgF /= dragHistory.length; avgCd /= dragHistory.length;
+
+  return { F: avgF, Cd: avgCd, xin, xout, Uref, Aref, rho };
+}
+
+// --- drawing --- //
+function draw(grids){
+  // clear fully
+  ctx.fillStyle = "black";
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+
+  // pressure overlay (smooth)
+  if(showPressure.checked){
+    const pressure = grids.smooth;
+    for(let i=0;i<cols;i++){
+      for(let j=0;j<rows;j++){
+        const pVal = pressure[i][j];
+        const maxP = 6; // tweak visually
+        const ratio = Math.min(pVal / maxP, 1);
+        let r,g,b;
+        if(ratio < 0.5){
+          r = Math.floor(255 * (ratio*2)); g = 255; b = 0;
+        } else {
+          r = 255; g = Math.floor(255 * (1 - (ratio-0.5)*2)); b = 0;
+        }
+        ctx.fillStyle = `rgba(${r},${g},${b},0.38)`;
+        ctx.fillRect(i*gridSize, j*gridSize, gridSize, gridSize);
+      }
+    }
+  }
+
+  // draw particles using ImageData (overlay on top of pressure)
+  if(showParticles.checked){
+    const imageData = ctx.getImageData(0,0,canvas.width,canvas.height);
+    const buf = imageData.data;
+    for(const p of particles){
+      const xi = Math.floor(p.x);
+      const yi = Math.floor(p.y);
+      if(xi>=0 && xi<canvas.width && yi>=0 && yi<canvas.height){
+        const idx = (yi*canvas.width + xi) * 4;
+        if(showVelocity.checked){
+          const sp = Math.hypot(p.vx, p.vy);
+          const R = Math.min(255, Math.floor(sp * 18));
+          const G = Math.max(0, 255 - R);
+          const B = Math.max(0, 255 - Math.floor(sp * 9));
+          buf[idx] = R; buf[idx+1] = G; buf[idx+2] = B; buf[idx+3] = 255;
+        } else {
+          buf[idx] = 0; buf[idx+1] = 255; buf[idx+2] = 255; buf[idx+3] = 255;
+        }
+      }
+    }
+    ctx.putImageData(imageData, 0, 0);
+  }
+
+  // streamlines (on top)
+  if(showStreamlines.checked){
+    ctx.lineWidth = 1;
+    for(const p of particles){
+      if(p.showTrail && p.trail && p.trail.length>1){
+        ctx.beginPath();
+        ctx.moveTo(p.trail[0].x, p.trail[0].y);
+        for(let t=1;t<p.trail.length;t++) ctx.lineTo(p.trail[t].x, p.trail[t].y);
+        ctx.strokeStyle = "rgba(0,255,255,0.35)";
+        ctx.stroke();
+      }
+    }
+  }
+
+  // turbulence highlight (approx vorticity from smooth pressure)
+  if(showTurbulence.checked){
+    const press = grids.smooth;
+    for(let i=1;i<cols-1;i++){
+      for(let j=1;j<rows-1;j++){
+        const curl = (press[i+1][j]-press[i-1][j]) - (press[i][j+1]-press[i][j-1]);
+        if(Math.abs(curl) > 1.5){
+          ctx.fillStyle = "rgba(255,0,255,0.25)";
+          ctx.fillRect(i*gridSize, j*gridSize, gridSize, gridSize);
+        }
+      }
+    }
+  }
+
+  // draw obstacle on top
+  ctx.fillStyle = "red";
+  ctx.beginPath();
+  ctx.arc(obstacle.x, obstacle.y, obstacle.r, 0, Math.PI*2);
+  ctx.fill();
+}
+
+// --- animate + compute drag --- //
+function animate(){
+  const grids = updateParticles(); // returns {smooth, count, sumVx2, cntV}
+  const { F, Cd, xin, xout, Uref, Aref, rho } = estimateDragAndCd_improved(grids);
+
+  // draw
+  draw(grids);
+
+  // draw integration slices
+  ctx.strokeStyle = "rgba(255,255,255,0.25)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(xin*gridSize + gridSize/2, 0); ctx.lineTo(xin*gridSize + gridSize/2, canvas.height);
+  ctx.moveTo(xout*gridSize + gridSize/2, 0); ctx.lineTo(xout*gridSize + gridSize/2, canvas.height);
+  ctx.stroke();
+
+  // metrics text
+  metricsDiv.innerHTML = `Uref: ${Uref.toFixed(2)} m/s &nbsp; | &nbsp; Drag (N/m): ${F.toFixed(3)} &nbsp; | &nbsp; Cd (2D per m): ${Cd.toFixed(3)} <span class="small">(ppm=${ppmInput.value}, ρ=${rhoInput.value})</span>`;
+
+  requestAnimationFrame(animate);
+}
+
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>
